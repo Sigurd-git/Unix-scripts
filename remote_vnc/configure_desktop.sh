@@ -312,11 +312,142 @@ configure_window_shortcuts() {
         '/xfwm4/custom/<Super>grave' string cycle_windows_key
 }
 
+desktop_entry_path() {
+    local desktop_id="$1"
+    local search_directory
+    local search_path="${XDG_DATA_HOME:-${HOME}/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+    local search_directories
+
+    IFS=: read -r -a search_directories <<< "${search_path}"
+    for search_directory in "${search_directories[@]}"; do
+        [[ -n "${search_directory}" && -f "${search_directory}/applications/${desktop_id}" ]] || continue
+        printf '%s\n' "${search_directory}/applications/${desktop_id}"
+        return 0
+    done
+    return 1
+}
+
+has_user_browser_setting() {
+    local config_home="${XDG_CONFIG_HOME:-${HOME}/.config}"
+    local data_applications="${XDG_DATA_HOME:-${HOME}/.local/share}/applications"
+    local desktop_name mime_file desktop_names
+    local mime_files=("${config_home}/mimeapps.list" "${data_applications}/mimeapps.list" "${data_applications}/defaults.list")
+
+    [[ -z "${BROWSER:-}" ]] || return 0
+    if [[ -f "${config_home}/xfce4/helpers.rc" ]] && grep -Eq \
+        '^WebBrowser=.+$' "${config_home}/xfce4/helpers.rc" && ! grep -Fxq \
+        'WebBrowser=debian-sensible-browser' "${config_home}/xfce4/helpers.rc"; then
+        return 0
+    fi
+    IFS=: read -r -a desktop_names <<< "$(tr '[:upper:]' '[:lower:]' <<< "${XDG_CURRENT_DESKTOP:-XFCE}")"
+    for desktop_name in "${desktop_names[@]}"; do
+        mime_files+=("${config_home}/${desktop_name}-mimeapps.list" "${data_applications}/${desktop_name}-mimeapps.list")
+    done
+    for mime_file in "${mime_files[@]}"; do
+        [[ -f "${mime_file}" ]] || continue
+        if awk '
+            /^[[:space:]]*\[/ { defaults = ($0 ~ /^[[:space:]]*\[(Default Applications|Removed Associations)\][[:space:]]*$/) }
+            defaults && /^[[:space:]]*(x-scheme-handler\/https?|text\/html)[[:space:]]*=[[:space:]]*[^[:space:];]/ { found = 1 }
+            END { exit !found }
+        ' "${mime_file}"; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+installed_browser() {
+    local desktop_id="$1"
+    local desktop_file browser_executable desktop_executable browser_executables
+    case "${desktop_id}" in
+        com.google.Chrome.desktop|google-chrome.desktop) browser_executables=(google-chrome-stable google-chrome) ;;
+        chromium.desktop|chromium-browser.desktop|org.chromium.Chromium.desktop) browser_executables=(chromium chromium-browser) ;;
+        firefox.desktop|firefox-esr.desktop|org.mozilla.firefox.desktop) browser_executables=(firefox firefox-esr) ;;
+        brave-browser.desktop) browser_executables=(brave-browser) ;;
+        microsoft-edge.desktop) browser_executables=(microsoft-edge-stable microsoft-edge) ;;
+        *) return 1 ;;
+    esac
+    desktop_file="$(desktop_entry_path "${desktop_id}")" || return 1
+    ! grep -Fxq 'Hidden=true' "${desktop_file}" || return 1
+    desktop_executable="$(awk '/^Exec=/ {sub(/^Exec=/, ""); print $1; exit}' "${desktop_file}")"
+    desktop_executable="${desktop_executable##*/}"
+    for browser_executable in "${browser_executables[@]}"; do
+        if [[ "${desktop_executable}" == "${browser_executable}" ]] &&
+           command -v "${browser_executable}" >/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+repair_notion_handler() {
+    local desktop_id=com.notion.app.desktop.notion.desktop
+    local scheme=x-scheme-handler/notion
+    local desktop_file
+
+    desktop_file="$(desktop_entry_path "${desktop_id}")" || return 0
+    grep -Eq '^MimeType=([^;]*;)*x-scheme-handler/notion(;|$)' "${desktop_file}" || return 1
+    if [[ "$(xdg-mime query default "${scheme}")" != "${desktop_id}" ]]; then
+        xdg-mime default "${desktop_id}" "${scheme}" || return 1
+    fi
+    [[ "$(xdg-mime query default "${scheme}")" == "${desktop_id}" ]]
+}
+
+repair_browser_handlers() {
+    local http_default https_default browser fallback candidate scheme
+
+    if has_user_browser_setting; then return 0; fi
+    http_default="$(xdg-mime query default x-scheme-handler/http || true)"
+    https_default="$(xdg-mime query default x-scheme-handler/https || true)"
+    if [[ "${http_default}" != chatgpt.desktop && "${https_default}" != chatgpt.desktop ]]; then
+        return 0
+    fi
+    browser="$(xdg-settings get default-web-browser 2>/dev/null || true)"
+    fallback=""
+    for candidate in "${http_default}" "${https_default}" "${browser}" \
+        com.google.Chrome.desktop google-chrome.desktop firefox.desktop firefox-esr.desktop org.mozilla.firefox.desktop \
+        chromium.desktop chromium-browser.desktop org.chromium.Chromium.desktop; do
+        if installed_browser "${candidate}"; then
+            fallback="${candidate}"
+            break
+        fi
+    done
+    if [[ -z "${fallback}" ]]; then
+        log_message 'ChatGPT is the default web handler, but no supported web browser is installed.'
+        return 1
+    fi
+
+    for scheme in http https; do
+        if [[ "$(xdg-mime query default "x-scheme-handler/${scheme}")" == chatgpt.desktop ]]; then
+            if ! xdg-mime default "${fallback}" "x-scheme-handler/${scheme}" ||
+               [[ "$(xdg-mime query default "x-scheme-handler/${scheme}")" != "${fallback}" ]]; then
+                log_message "Could not set ${scheme} to ${fallback}."
+                return 1
+            fi
+            log_message "Set ${scheme} to ${fallback} for the desktop browser."
+        fi
+    done
+}
+
+repair_web_handlers() {
+    local repair_status=0
+
+    command -v xdg-mime >/dev/null || return 1
+    if ! repair_notion_handler; then
+        log_message 'Could not register the official Notion login callback.'
+        repair_status=1
+    fi
+    repair_browser_handlers || repair_status=1
+    return "${repair_status}"
+}
+
 apply_profile() {
     local active_theme="Greybird"
     local active_window_theme="Default"
     local expected_marker
     local existing_marker=""
+
+    repair_web_handlers || log_message 'Desktop URL handler repair did not complete.'
 
     if theme_is_valid; then
         active_theme="${theme_name}"
@@ -402,6 +533,9 @@ case "${action}" in
         }
         apply_profile
         ;;
+    repair-web-handlers)
+        repair_web_handlers
+        ;;
     status)
         [[ -s "${profile_state_file}" ]] || {
             printf 'Desktop profile has not run yet.\n' >&2
@@ -410,7 +544,7 @@ case "${action}" in
         cat "${profile_state_file}"
         ;;
     *)
-        printf 'Usage: %s {prepare|apply [--force]|status}\n' "$0" >&2
+        printf 'Usage: %s {prepare|apply [--force]|repair-web-handlers|status}\n' "$0" >&2
         exit 2
         ;;
 esac

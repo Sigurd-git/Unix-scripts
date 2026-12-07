@@ -16,11 +16,15 @@ cp "${repository_directory}/remote_vnc/environment_common.sh" "${release_directo
 
 for script_name in start_vnc.sh configure_desktop.sh macos_shortcut.sh \
     start_opencodex.sh prepare_environment.sh bh-env.sh provision_environment.sh \
+    update_craft_apps.sh configure_craft_mcp.sh \
+    update_claude_code.sh configure_claude_craft_mcp.sh install_codex_seed.sh \
+    install_notion_desktop.sh install_chatgpt_desktop.sh chatgpt-archive-keyring.asc \
     remote_vnc_job_sshd.sh; do
     printf '#!/usr/bin/env bash\nexit 99\n' > "${release_directory}/${script_name}"
 done
 for file_name in bluehive-aurora.svg ubuntu-vnc-xfce-g3_24.04.sha256 \
-    ubuntu-vnc-xfce-g3_24.04.def environment-packages.txt matlab-products.txt \
+    ubuntu-vnc-xfce-g3_24.04.def ubuntu-vnc-xfce-g3_24.04-craft.def \
+    environment-packages.txt matlab-products.txt \
     authorized_keys; do
     touch "${release_directory}/${file_name}"
 done

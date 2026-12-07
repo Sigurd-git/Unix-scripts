@@ -16,18 +16,57 @@ plugins or launchers. `bluehive-aurora.svg` is the bundled 2560x1440 background.
 The profile keeps later user edits until its version changes, and supports a
 manual `apply --force` refresh.
 
-The VNC Slurm job first checks the shared base image:
+The VNC Slurm job caches a private desktop SIF under
+`users/$USER/images/ubuntu-vnc-xfce-g3_24.04-craft-<recipe>.sif`. Its image
+test checks the three Craft GUI/CLI pairs and desktop entries, Codex, Claude
+Code, Notion Desktop, ChatGPT Desktop, and the VNC tools. The preferred input for a new build is:
 
 ```text
 /scratch/snormanh_lab/shared/remote-vnc/images/ubuntu-vnc-xfce-g3_24.04.sif
 ```
 
-If that image is unavailable or invalid, `build_vnc_image.sh` builds a private
-copy under `$REMOTE_SHARED_ROOT/remote-vnc/users/$USER/images/` inside the VNC
-allocation. Both the shared SIF recipe and the private fallback install Ubuntu's
-`bubblewrap` package and verify that `bwrap` is available. The default launch
-then prepares a named writable sandbox under
-`users/$USER/environments/`.
+If that base fails validation, `build_vnc_image.sh` uses the pinned amd64 OCI
+image. The default launch prepares or reuses a named writable sandbox under
+`users/$USER/environments/`. Existing generations receive new applications
+through the same job-start update used by freshly built desktops.
+
+`update_craft_apps.sh` selects the latest stable Linux x86_64 tarball from
+each `storytold` project and checks the GitHub asset SHA-256, CLI version and
+GUI libraries before switching the active release. The image installs system
+launchers in `/usr/local/bin`. Each job exposes the selected GUI and CLI
+through `~/.local/bin` and installs the XFCE menu entries in the user's data
+directory. The update log is `~/.local/state/remote-vnc/craft-update.log`.
+`update_claude_code.sh` checks Anthropic's `latest` channel and verifies the
+Linux executable against the release manifest.
+
+`install_notion_desktop.sh user` checks the signed `com.notion.app.desktop.notion`
+package from Notion's official Linux repository. It reuses a matching home
+cache or image copy and uses the official package's native executable in the
+VNC container. The stable user launcher is `~/.local/bin/notion`; the installer
+adds the Notion entry to the XFCE Applications menu. Each job checks Notion in
+parallel with the other desktop applications. Its startup log is
+`state/jobs/<job-id>/notion-update.log` under the private user service directory.
+Both job modes use the profile at `environments/<name>/home/.config/Notion` in
+the private user service directory. Immutable jobs bind it into their job home
+and reuse the installation cache under `state/immutable-notion/`. The older
+unscoped `state/immutable-notion/.config/Notion` stays available for recovery.
+Launch Notion
+from the desktop and complete sign-in through the browser. At desktop startup,
+the profile registers the official Notion login callback and selects an installed
+browser if HTTP or HTTPS inherits ChatGPT as its handler. Existing browser
+preferences take precedence. To repeat the check in an existing XFCE session,
+run `remote-vnc-desktop-profile repair-web-handlers` with the current profile script.
+
+The image installs ChatGPT Desktop from OpenAI's signed Linux APT repository.
+The ChatGPT shortcut is available on the XFCE desktop in both job modes.
+Sign in with the ChatGPT account that owns your existing subscription.
+
+Codex and Claude Code register `wordcraft-cli mcp`, `vectorcraft-cli mcp
+--headless`, and `deckcraft-cli mcp` in the container user's configuration.
+The container reuses an available BlueHive Claude login through the host home
+mount when the container has no separate login. Existing mutable generations
+also check for the two X11 keyboard libraries used by the Craft GUIs and
+install missing libraries in place.
 
 `prepare_environment.sh` creates versioned sandbox generations and calls
 `provision_environment.sh` with fakeroot. The recipe installs the package list,

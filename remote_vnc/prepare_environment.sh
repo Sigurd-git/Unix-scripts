@@ -116,6 +116,51 @@ generation_is_valid() {
     ' >/dev/null 2>&1
 }
 
+desktop_runtime_dependencies_available() {
+    local generation_directory="$1"
+    local remaining_seconds=$((build_deadline - SECONDS))
+
+    ((remaining_seconds > 0)) || return 1
+    # Craft loads the XKB libraries at runtime, so an ldd check alone misses them.
+    timeout --kill-after=5s "${remaining_seconds}" \
+        apptainer exec --cleanenv --no-mount home,cwd \
+        --pwd / "${generation_directory}/rootfs" /bin/sh -ec '
+            test -s /usr/lib/x86_64-linux-gnu/libxkbcommon-x11.so.0
+            test -s /usr/lib/x86_64-linux-gnu/libxcb-xkb.so.1
+            command -v ostree >/dev/null
+            command -v gpg >/dev/null
+        ' 9>&- >/dev/null 2>&1
+}
+
+repair_desktop_runtime_dependencies() {
+    local generation_directory="$1"
+    local remaining_seconds=$((build_deadline - SECONDS))
+
+    ((remaining_seconds > 0)) || {
+        printf 'The environment build deadline expired before installing desktop runtime dependencies.\n' >&2
+        return 1
+    }
+    write_environment_status "PROVISIONING_ENVIRONMENT"
+    printf '[bh-env] Checking missing Craft and Notion dependencies in reused generation %s.\n' \
+        "$(basename "${generation_directory}")" >&2
+    timeout --kill-after=5s "${remaining_seconds}" \
+        apptainer exec --cleanenv --no-mount home,cwd \
+        --pwd / --writable --fakeroot "${generation_directory}/rootfs" /bin/sh -ec '
+            set --
+            test -s /usr/lib/x86_64-linux-gnu/libxkbcommon-x11.so.0 || set -- "$@" libxkbcommon-x11-0
+            test -s /usr/lib/x86_64-linux-gnu/libxcb-xkb.so.1 || set -- "$@" libxcb-xkb1
+            command -v ostree >/dev/null || set -- "$@" ostree
+            command -v gpg >/dev/null || set -- "$@" gpg
+            if [ "$#" -gt 0 ]; then
+                export DEBIAN_FRONTEND=noninteractive
+                apt-get -o APT::Sandbox::User=root update
+                apt-get -o APT::Sandbox::User=root install -y --no-install-recommends \
+                    --reinstall "$@"
+            fi
+        ' 9>&- >&2 || return 1
+    desktop_runtime_dependencies_available "${generation_directory}"
+}
+
 print_environment_record() {
     local generation_directory="$1"
     local preparation_result="$2"
@@ -128,15 +173,13 @@ print_environment_record() {
         "${preparation_result}"
 }
 
-write_environment_status "CHECKING_ENVIRONMENT"
-current_generation="$(
-    bh_env_read_current_generation "${environment_directory}" 2>/dev/null || true
-)"
-if [[ "${force_rebuild}" == "false" && -n "${current_generation}" ]] &&
-   generation_is_valid "${current_generation}"; then
+print_reused_generation() {
+    local generation_directory="$1"
+    local current_recipe_digest preparation_result
+
     current_recipe_digest="$(
         awk -F= '$1 == "RECIPE_DIGEST" { print $2; exit }' \
-            "${current_generation}/metadata.env"
+            "${generation_directory}/metadata.env"
     )"
     if [[ "${current_recipe_digest}" == "${recipe_digest}" ]]; then
         preparation_result="existing"
@@ -144,7 +187,17 @@ if [[ "${force_rebuild}" == "false" && -n "${current_generation}" ]] &&
         preparation_result="existing:update-available"
     fi
     write_environment_status "ENVIRONMENT_READY:${preparation_result}"
-    print_environment_record "${current_generation}" "${preparation_result}"
+    print_environment_record "${generation_directory}" "${preparation_result}"
+}
+
+write_environment_status "CHECKING_ENVIRONMENT"
+current_generation="$(
+    bh_env_read_current_generation "${environment_directory}" 2>/dev/null || true
+)"
+if [[ "${force_rebuild}" == "false" && -n "${current_generation}" ]] &&
+   generation_is_valid "${current_generation}" &&
+   desktop_runtime_dependencies_available "${current_generation}"; then
+    print_reused_generation "${current_generation}"
     exit 0
 fi
 
@@ -165,8 +218,13 @@ current_generation="$(
 )"
 if [[ "${force_rebuild}" == "false" && -n "${current_generation}" ]] &&
    generation_is_valid "${current_generation}"; then
-    write_environment_status "ENVIRONMENT_READY:existing"
-    print_environment_record "${current_generation}" "existing"
+    if ! desktop_runtime_dependencies_available "${current_generation}" &&
+       ! repair_desktop_runtime_dependencies "${current_generation}"; then
+        printf '[bh-env] Craft or Notion dependency repair failed in %s.\n' \
+            "${current_generation}" >&2
+        exit 4
+    fi
+    print_reused_generation "${current_generation}"
     exit 0
 fi
 

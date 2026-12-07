@@ -133,7 +133,11 @@ submits the `my_sshd` Slurm job. After startup, it reads the port and node from
 
 ## 8. Remote VNC
 
-VNC prefers this shared read-only image:
+VNC builds a private default SIF containing the three Craft desktop applications,
+their CLI and MCP servers, Claude Code, the official Notion Desktop, and ChatGPT
+Desktop from OpenAI's signed APT repository. Open ChatGPT from its XFCE desktop
+shortcut and sign in with the ChatGPT account that owns your subscription. The
+preferred Ubuntu/XFCE base is:
 
 ```text
 /scratch/snormanh_lab/shared/remote-vnc/images/ubuntu-vnc-xfce-g3_24.04.sif
@@ -156,8 +160,14 @@ $REMOTE_SHARED_ROOT/remote-vnc/users/$USER/
 `deploy_remote_tools.sh --vnc` and `--all` copy these files but do not build a
 SIF on the login node.
 
-If the shared SIF is unreadable or fails validation, the VNC job builds a
-private image inside its Slurm allocation from the pinned Apptainer definition.
+Each new VNC job validates the private SIF and checks upstream releases of the
+three Craft apps, Claude Code, and Notion Desktop in parallel before the desktop
+starts. Open Notion from the XFCE Applications menu or run `notion` in the
+desktop terminal, then sign in from the app. Mutable jobs use the existing user
+home. Read-only SIF jobs use the same Notion profile as the mutable environment
+with the same name, so restarting or switching modes retains that environment's
+login. Each environment name keeps its own profile. On a new build, an
+unavailable or invalid shared base causes the job to use the pinned OCI digest.
 Override the writable remote root for one run with:
 
 ```bash

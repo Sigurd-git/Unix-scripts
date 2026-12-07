@@ -32,7 +32,7 @@ prepare_environment_script="${release_directory}/prepare_environment.sh"
 environment_common_helpers="${release_directory}/environment_common.sh"
 canonical_checksum_file="${release_directory}/ubuntu-vnc-xfce-g3_24.04.sha256"
 definition_file="${release_directory}/ubuntu-vnc-xfce-g3_24.04.def"
-user_image_path="${user_service_directory}/images/ubuntu-vnc-xfce-g3_24.04.sif"
+user_image_path="${user_service_directory}/images/ubuntu-vnc-xfce-g3_24.04-craft.sif"
 selected_image_path=""
 runtime_image_path=""
 environment_home=""
@@ -312,9 +312,12 @@ vnc_ready=false
 # Updates run inside the allocation, before AI services become ready.
 ai_update_timeout_seconds=0
 [[ "${environment_mode}" == "mutable" ]] && ai_update_timeout_seconds=900
+# Parallel desktop updates (480s) and two MCP steps (30s each), with 5s termination grace each.
+desktop_apps_timeout_seconds=555
+vnc_wait_seconds=$((startup_timeout_seconds + opencodex_startup_timeout_seconds +
+    120 + ai_update_timeout_seconds + desktop_apps_timeout_seconds))
 for ((attempt_number = 1;
-      attempt_number <= startup_timeout_seconds +
-          opencodex_startup_timeout_seconds + 120 + ai_update_timeout_seconds;
+      attempt_number <= vnc_wait_seconds;
       attempt_number++)); do
     if ! kill -0 "${vnc_launcher_process_id}" 2>/dev/null; then
         vnc_exit_status=0
@@ -343,7 +346,7 @@ for ((attempt_number = 1;
 done
 [[ "${vnc_ready}" == "true" ]] || {
     printf 'VNC did not become ready within %s seconds.\n' \
-        "$((startup_timeout_seconds + opencodex_startup_timeout_seconds + 120 + ai_update_timeout_seconds))" >&2
+        "${vnc_wait_seconds}" >&2
     exit 3
 }
 

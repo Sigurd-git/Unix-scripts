@@ -64,6 +64,20 @@ codex_app_server_process_id=""
 container_instance_name=""
 container_instance_process_id=""
 ai_update_timeout_seconds=900
+desktop_update_timeout_seconds=480
+craft_mcp_timeout_seconds=30
+desktop_timeout_kill_grace_seconds=5
+craft_update_script="${release_directory}/update_craft_apps.sh"
+claude_update_script="${release_directory}/update_claude_code.sh"
+notion_update_script="${release_directory}/install_notion_desktop.sh"
+craft_mcp_script="${release_directory}/configure_craft_mcp.sh"
+claude_mcp_script="${release_directory}/configure_claude_craft_mcp.sh"
+craft_update_log_file="${job_state_directory}/craft-update.log"
+claude_update_log_file="${job_state_directory}/claude-update.log"
+notion_update_log_file="${job_state_directory}/notion-update.log"
+craft_update_process_id=""
+claude_update_process_id=""
+notion_update_process_id=""
 slurm_binary_directory=""
 host_path_prefix=""
 desktop_profile_source="${release_directory}/configure_desktop.sh"
@@ -82,6 +96,9 @@ macos_shortcuts_status="NOT_STARTED"
 for required_file in \
     "${image_path}" "${matlab_vnc_launcher}" "${environment_common_helpers}" \
     "${opencodex_service_launcher}" "${desktop_profile_source}" \
+    "${craft_update_script}" "${craft_mcp_script}" \
+    "${claude_update_script}" "${claude_mcp_script}" \
+    "${notion_update_script}" \
     "${macos_shortcut_source}" \
     "${desktop_wallpaper_source}"; do
     [[ -r "${required_file}" ]] || {
@@ -149,8 +166,17 @@ write_matlab_warmup_status() {
 
 cleanup() {
     local exit_status=$?
+    local update_process_id
 
     trap - EXIT INT TERM
+
+    for update_process_id in "${craft_update_process_id}" "${claude_update_process_id}" \
+        "${notion_update_process_id}"; do
+        if [[ -n "${update_process_id}" ]] && kill -0 "${update_process_id}" 2>/dev/null; then
+            kill -TERM "${update_process_id}" 2>/dev/null || true
+            wait "${update_process_id}" 2>/dev/null || true
+        fi
+    done
 
     if [[ -n "${opencodex_service_process_id}" ]] &&
        kill -0 "${opencodex_service_process_id}" 2>/dev/null; then
@@ -401,6 +427,81 @@ container_options+=(
     --env "BH_ENV_GENERATION=${environment_generation}"
     --env "XAUTHORITY=${container_home}/.Xauthority"
 )
+
+bind_immutable_notion_home() {
+    local environment_directory
+    local profile_directory=.config/Notion
+    local cache_directory=.local/share/remote-vnc/notion
+    local cache_home="${state_directory}/immutable-notion"
+
+    environment_directory="$(bh_env_environment_directory "${user_service_directory}" "${environment_name}")"
+    # This is the same persistent home used by the named mutable environment.
+    # The previous immutable profile was shared across names, so it stays on disk
+    # without being assigned to an environment of unknown account ownership.
+    mkdir -p "${environment_directory}/home/${profile_directory}" \
+        "${cache_home}/${cache_directory}" \
+        "${session_home}/${profile_directory}" "${session_home}/${cache_directory}"
+    container_options+=(
+        --bind "${environment_directory}/home/${profile_directory}:${container_home}/${profile_directory}"
+        --bind "${cache_home}/${cache_directory}:${container_home}/${cache_directory}"
+    )
+}
+
+if [[ "${environment_mode}" == "immutable" ]]; then
+    bind_immutable_notion_home
+fi
+
+prepare_desktop_apps() {
+    local update_failed=false
+    local update_command=(
+        timeout -k "${desktop_timeout_kill_grace_seconds}" "${desktop_update_timeout_seconds}"
+        "${apptainer_executable}" "${container_options[@]}" "${image_path}" /bin/bash
+    )
+
+    write_status "UPDATING_DESKTOP_APPS"
+    printf 'Checking for Craft, Claude Code and Notion Desktop updates before starting the VNC desktop.\n'
+    "${update_command[@]}" "${craft_update_script}" user > "${craft_update_log_file}" 2>&1 &
+    craft_update_process_id=$!
+    "${update_command[@]}" "${claude_update_script}" user > "${claude_update_log_file}" 2>&1 &
+    claude_update_process_id=$!
+    "${update_command[@]}" "${notion_update_script}" user > "${notion_update_log_file}" 2>&1 &
+    notion_update_process_id=$!
+
+    wait "${craft_update_process_id}" || {
+        printf 'Craft app update failed (status %s). Log: %s\n' "$?" "${craft_update_log_file}" >&2
+        update_failed=true
+    }
+    craft_update_process_id=""
+    wait "${claude_update_process_id}" || {
+        printf 'Claude Code update failed (status %s). Log: %s\n' "$?" "${claude_update_log_file}" >&2
+        update_failed=true
+    }
+    claude_update_process_id=""
+    wait "${notion_update_process_id}" || {
+        printf 'Notion Desktop update failed (status %s). Log: %s\n' "$?" "${notion_update_log_file}" >&2
+        update_failed=true
+    }
+    notion_update_process_id=""
+    [[ "${update_failed}" == "false" ]] || return 1
+
+    write_status "CONFIGURING_DESKTOP_MCP"
+    if ! timeout -k "${desktop_timeout_kill_grace_seconds}" "${craft_mcp_timeout_seconds}" \
+        "${apptainer_executable}" "${container_options[@]}" "${image_path}" \
+        /bin/bash "${claude_mcp_script}" >> "${claude_update_log_file}" 2>&1; then
+        printf 'Claude Code MCP registration failed. Log: %s\n' "${claude_update_log_file}" >&2
+        return 1
+    fi
+    if [[ "${environment_mode}" == "immutable" ]] &&
+       ! timeout -k "${desktop_timeout_kill_grace_seconds}" "${craft_mcp_timeout_seconds}" \
+           "${apptainer_executable}" "${container_options[@]}" "${image_path}" \
+           /bin/bash "${craft_mcp_script}" >> "${craft_update_log_file}" 2>&1; then
+        printf 'Codex MCP registration failed. Log: %s\n' \
+            "${craft_update_log_file}" >&2
+        return 1
+    fi
+}
+
+prepare_desktop_apps
 
 if ! "${apptainer_executable}" "${container_options[@]}" "${image_path}" \
     "${container_desktop_profile_launcher}" prepare; then
@@ -693,12 +794,15 @@ fi
     printf 'X-XFCE-CommandsWithParameter=%%B;\n'
 } > "${session_home}/.local/share/xfce4/helpers/bluehive-host-terminal.desktop"
 
-{
-    printf 'WebBrowser=debian-sensible-browser\n'
-    printf 'MailReader=thunderbird\n'
-    printf 'TerminalEmulator=xfce4-terminal\n'
-    printf 'FileManager=thunar\n'
-} > "${session_home}/.config/xfce4/helpers.rc"
+if [[ ! -e "${session_home}/.config/xfce4/helpers.rc" &&
+      ! -L "${session_home}/.config/xfce4/helpers.rc" ]]; then
+    {
+        printf 'WebBrowser=debian-sensible-browser\n'
+        printf 'MailReader=thunderbird\n'
+        printf 'TerminalEmulator=xfce4-terminal\n'
+        printf 'FileManager=thunar\n'
+    } > "${session_home}/.config/xfce4/helpers.rc"
+fi
 
 {
     printf '[Desktop Entry]\n'
@@ -737,6 +841,18 @@ cp "${session_home}/.local/share/applications/bh-env-terminal.desktop" \
     "${session_home}/Desktop/Environment Terminal.desktop"
 chmod 700 "${session_home}/Desktop/Environment Terminal.desktop"
 
+{
+    printf '[Desktop Entry]\n'
+    printf 'Version=1.0\n'
+    printf 'Type=Application\n'
+    printf 'Name=ChatGPT\n'
+    printf 'Icon=chatgpt\n'
+    printf 'Exec=chatgpt %%U\n'
+    printf 'Terminal=false\n'
+    printf 'Categories=Network;Utility;\n'
+} > "${session_home}/Desktop/ChatGPT.desktop"
+chmod 700 "${session_home}/Desktop/ChatGPT.desktop"
+
 if [[ "${environment_mode}" == "mutable" ]]; then
     rm -f \
         "${session_home}/Desktop/MATLAB R2024b.desktop" \
@@ -770,17 +886,6 @@ if [[ "${environment_mode}" == "mutable" ]]; then
         printf '[Desktop Entry]\n'
         printf 'Version=1.0\n'
         printf 'Type=Application\n'
-        printf 'Name=ChatGPT\n'
-        printf 'Icon=chatgpt\n'
-        printf 'Exec=/usr/bin/chatgpt %%U\n'
-        printf 'Terminal=false\n'
-        printf 'Categories=Network;Utility;\n'
-    } > "${session_home}/Desktop/ChatGPT.desktop"
-
-    {
-        printf '[Desktop Entry]\n'
-        printf 'Version=1.0\n'
-        printf 'Type=Application\n'
         printf 'Name=MATLAB R2025b\n'
         printf 'Icon=matlab\n'
         printf 'Exec=%s\n' "${container_environment_matlab_launcher}"
@@ -790,7 +895,6 @@ if [[ "${environment_mode}" == "mutable" ]]; then
     chmod 700 \
         "${session_home}/Desktop/Environment Admin Terminal.desktop" \
         "${session_home}/Desktop/Google Chrome.desktop" \
-        "${session_home}/Desktop/ChatGPT.desktop" \
         "${session_home}/Desktop/MATLAB R2025b.desktop"
 fi
 
@@ -1001,8 +1105,10 @@ if [[ "${environment_mode}" == "mutable" ]]; then
         > "${opencodex_service_directory}/launcher-process-id"
 
     opencodex_ready=false
+    service_wait_seconds=$((opencodex_startup_timeout_seconds + 120 +
+        ai_update_timeout_seconds + craft_mcp_timeout_seconds + desktop_timeout_kill_grace_seconds))
     for ((attempt_number = 1;
-          attempt_number <= opencodex_startup_timeout_seconds + 120 + ai_update_timeout_seconds;
+          attempt_number <= service_wait_seconds;
           attempt_number++)); do
         if ! kill -0 "${opencodex_service_process_id}" 2>/dev/null; then
             opencodex_exit_status=0
@@ -1025,7 +1131,7 @@ if [[ "${environment_mode}" == "mutable" ]]; then
     done
     [[ "${opencodex_ready}" == "true" ]] || {
         printf 'OpenCodex did not become ready within %s seconds.\n' \
-            "$((opencodex_startup_timeout_seconds + 120 + ai_update_timeout_seconds))" >&2
+            "${service_wait_seconds}" >&2
         sed -n '1,240p' "${opencodex_service_log_file}" >&2 || true
         exit 7
     }

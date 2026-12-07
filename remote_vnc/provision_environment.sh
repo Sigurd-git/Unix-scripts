@@ -7,6 +7,9 @@ release_directory="${BH_ENV_RELEASE_DIRECTORY:-/opt/bh-env-release}"
 build_directory="${BH_ENV_BUILD_DIRECTORY:-/var/tmp/bh-env-build}"
 package_list_file="${release_directory}/environment-packages.txt"
 matlab_products_file="${release_directory}/matlab-products.txt"
+codex_seed_installer="${release_directory}/install_codex_seed.sh"
+chatgpt_installer="${release_directory}/install_chatgpt_desktop.sh"
+chatgpt_archive_key="${release_directory}/chatgpt-archive-keyring.asc"
 matlab_release="R2025b"
 matlab_destination="/opt/matlab/${matlab_release}"
 node_version="22.23.2"
@@ -15,18 +18,9 @@ node_archive_url="https://nodejs.org/dist/v${node_version}/${node_archive_name}"
 node_archive_sha256="d60acfe00a2932254bb0ad20e01b0d74397a0875595de719654b214f4b03f307"
 node_destination="/opt/node-v${node_version}"
 opencodex_version="2.39.0"
-codex_cli_version="0.150.1"
-codex_target="x86_64-unknown-linux-musl"
-codex_package_name="codex-package-${codex_target}.tar.gz"
-codex_package_url="https://releases.openai.com/codex/releases/${codex_cli_version}/${codex_package_name}"
-codex_package_sha256="00aba704f029f6dc0d948be407a756e0c97cc840132fd691353b2c6b0a505b17"
-codex_seed_home="/opt/codex-home"
-codex_standalone_root="${codex_seed_home}/packages/standalone"
-codex_release_name="${codex_cli_version}-${codex_target}"
 export PATH="/usr/local/cuda/bin:${matlab_destination}/bin:${PATH}"
 cuda_keyring_url="https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb"
 chrome_deb_url="https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"
-chatgpt_deb_url="https://persistent.oaistatic.com/codex-app-prod/linux/deb/latest/chatgpt_amd64.deb"
 mpm_url="https://www.mathworks.com/mpm/glnxa64/mpm"
 manifest_directory="/etc/bh-env"
 manifest_file="${manifest_directory}/build-manifest.env"
@@ -40,7 +34,8 @@ temporary_manifest="${build_directory}/build-manifest.env"
     printf 'The environment recipe supports Linux x86_64 only.\n' >&2
     exit 2
 }
-for required_file in "${package_list_file}" "${matlab_products_file}"; do
+for required_file in "${package_list_file}" "${matlab_products_file}" "${codex_seed_installer}" \
+    "${chatgpt_installer}" "${chatgpt_archive_key}"; do
     [[ -r "${required_file}" ]] || {
         printf 'Required recipe file is missing: %s\n' "${required_file}" >&2
         exit 2
@@ -140,49 +135,7 @@ printf '[bh-env] Installing OpenCodex %s.\n' "${opencodex_version}"
 npm install --global --prefix /usr/local --omit=dev --no-audit --no-fund \
     "@bitkyc08/opencodex@${opencodex_version}"
 
-codex_package_archive="${build_directory}/${codex_package_name}"
-download_file "${codex_package_url}" "${codex_package_archive}"
-actual_codex_package_sha256="$(
-    sha256sum "${codex_package_archive}" | awk '{ print $1; exit }'
-)"
-[[ "${actual_codex_package_sha256}" == "${codex_package_sha256}" ]] || {
-    printf 'Codex package checksum mismatch: expected %s, found %s.\n' \
-        "${codex_package_sha256}" \
-        "${actual_codex_package_sha256}" >&2
-    exit 3
-}
-printf '[bh-env] Installing standalone Codex CLI %s.\n' \
-    "${codex_cli_version}"
-codex_release_directory="${codex_standalone_root}/releases/${codex_release_name}"
-codex_staging_directory="${codex_standalone_root}/releases/.staging-${codex_release_name}"
-[[ ! -e "${codex_release_directory}" && ! -L "${codex_release_directory}" ]] || {
-    printf 'Codex release destination already exists: %s\n' \
-        "${codex_release_directory}" >&2
-    exit 3
-}
-mkdir -p "${codex_staging_directory}"
-tar -xzf "${codex_package_archive}" -C "${codex_staging_directory}"
-for codex_executable in \
-    bin/codex bin/codex-code-mode-host codex-path/rg codex-resources/bwrap; do
-    [[ -f "${codex_staging_directory}/${codex_executable}" ]] || {
-        printf 'Codex package is missing: %s\n' "${codex_executable}" >&2
-        exit 3
-    }
-    chmod 0755 "${codex_staging_directory}/${codex_executable}"
-done
-[[ -f "${codex_staging_directory}/codex-package.json" ]] || {
-    printf 'Codex package metadata is missing.\n' >&2
-    exit 3
-}
-ln -s bin/codex "${codex_staging_directory}/codex"
-mv "${codex_staging_directory}" "${codex_release_directory}"
-ln -s "releases/${codex_release_name}" "${codex_standalone_root}/current"
-ln -sfn "${codex_standalone_root}/current/bin/codex" /usr/local/bin/codex
-[[ "$(codex --version | awk '{ print $NF; exit }')" == \
-    "${codex_cli_version}" ]] || {
-    printf 'Standalone Codex CLI version validation failed.\n' >&2
-    exit 3
-}
+codex_manifest="$(/bin/bash "${codex_seed_installer}")"
 
 cuda_keyring_deb="${build_directory}/cuda-keyring.deb"
 download_file "${cuda_keyring_url}" "${cuda_keyring_deb}"
@@ -195,11 +148,10 @@ apt-get install -y --no-install-recommends \
     cuda-libraries-dev-12-5
 
 chrome_deb="${build_directory}/google-chrome-stable.deb"
-chatgpt_deb="${build_directory}/chatgpt.deb"
 download_file "${chrome_deb_url}" "${chrome_deb}"
-download_file "${chatgpt_deb_url}" "${chatgpt_deb}"
-printf '[bh-env] Installing Google Chrome and ChatGPT.\n'
-apt-get install -y "${chrome_deb}" "${chatgpt_deb}"
+printf '[bh-env] Installing Google Chrome.\n'
+apt-get install -y "${chrome_deb}"
+chatgpt_manifest="$(/bin/bash "${chatgpt_installer}" "${chatgpt_archive_key}")"
 
 uv_installer="${build_directory}/uv-installer.sh"
 pixi_installer="${build_directory}/pixi-installer.sh"
@@ -296,11 +248,8 @@ printf 'NPM_VERSION=%s\n' "$(npm --version)" \
 printf 'OPENCODEX_VERSION=%s\n' \
     "$(ocx --version | awk '{ print $NF; exit }')" \
     >> "${temporary_manifest}"
-printf 'CODEX_CLI_VERSION=%s\n' \
-    "$(codex --version | awk '{ print $NF; exit }')" \
-    >> "${temporary_manifest}"
+printf '%s\n' "${codex_manifest}" >> "${temporary_manifest}"
 record_download NODE_ARCHIVE "${node_archive}"
-record_download CODEX_PACKAGE "${codex_package_archive}"
 printf 'CUDA_TOOLKIT_VERSION=%s\n' \
     "$(nvcc --version | awk '/release/ { sub(/.*release /, ""); sub(/,.*/, ""); print; exit }')" \
     >> "${temporary_manifest}"
@@ -318,19 +267,13 @@ printf 'MATLAB_SPLASH_DEPENDENCIES=resolved\n' \
 printf 'CHROME_VERSION=%s\n' \
     "$(dpkg-query -W -f='${Version}' google-chrome-stable)" \
     >> "${temporary_manifest}"
-chatgpt_package_name="$(dpkg-deb -f "${chatgpt_deb}" Package)"
-printf 'CHATGPT_PACKAGE=%s\n' "${chatgpt_package_name}" \
-    >> "${temporary_manifest}"
-printf 'CHATGPT_VERSION=%s\n' \
-    "$(dpkg-query -W -f='${Version}' "${chatgpt_package_name}")" \
-    >> "${temporary_manifest}"
+printf '%s\n' "${chatgpt_manifest}" >> "${temporary_manifest}"
 printf 'UV_VERSION=%s\n' "$(uv --version | awk '{ print $2; exit }')" \
     >> "${temporary_manifest}"
 printf 'PIXI_VERSION=%s\n' "$(pixi --version | awk '{ print $2; exit }')" \
     >> "${temporary_manifest}"
 record_download CUDA_KEYRING "${cuda_keyring_deb}"
 record_download CHROME_DEB "${chrome_deb}"
-record_download CHATGPT_DEB "${chatgpt_deb}"
 record_download UV_INSTALLER "${uv_installer}"
 record_download PIXI_INSTALLER "${pixi_installer}"
 record_download MPM "${mpm_executable}"

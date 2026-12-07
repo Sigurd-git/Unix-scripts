@@ -130,7 +130,7 @@ blhc3 --service sshd
 # Use a named persistent environment
 ./remote_vnc.sh --env analysis --restart
 
-# Keep the original read-only VNC image
+# Run the Craft-equipped SIF directly
 ./remote_vnc.sh --immutable --restart
 
 # Reuse the running VNC job without opening a viewer
@@ -340,25 +340,20 @@ not build a SIF on the login node.
 
 #### Image selection and automatic build
 
-The preferred read-only image is:
+The job builds its private desktop image from this shared Ubuntu/XFCE base:
 
 ```text
 /scratch/snormanh_lab/shared/remote-vnc/images/ubuntu-vnc-xfce-g3_24.04.sif
 ```
 
-The job selects an image in this order:
-
-1. Use the shared SIF when it is readable and its SHA-256 is
-   `2848904237e27cba487a14af1613d40ea4ab02d3d3808d36daa49cb831a3ffaf`.
-2. Use the private SIF under `users/${USER}/images/` when its sidecar checksum
-   and runtime checks pass.
-3. Build a private SIF inside the current VNC Slurm job.
-
-The Apptainer definition pins the Linux amd64 source manifest instead of the
-mutable `24.04` tag. Base-image build cache and temporary data stay in
-`SLURM_TMPDIR`; a per-user `flock` prevents concurrent jobs from building the
-same image. The image preparation deadline is 30 minutes. Git stores the
-definition and checksums, while `.gitignore` excludes SIF binaries.
+The default SIF includes WordCraft, VectorCraft, DeckCraft, their CLI and MCP
+servers, Codex, Claude Code, Notion Desktop, and ChatGPT Desktop. Under `users/$USER/images/`, the launcher reuses the
+image for the current recipe after checking its SHA-256 and running its embedded
+tests. On a cache miss, it verifies the shared SIF against
+`remote_vnc/ubuntu-vnc-xfce-g3_24.04.sha256`. If the shared base is unavailable
+or fails validation, the build uses the pinned Linux amd64 OCI digest.
+The build runs inside Slurm, uses a per-user lock and node-local temporary
+storage, and activates the new SIF after validation.
 
 The selected SIF is the base for the named writable sandbox. Environment build
 files stay under the private user directory because the complete MATLAB and
@@ -575,6 +570,37 @@ prefix, and Codex retains its official standalone installation. A failed check
 or update aborts startup with a log path. Reconnecting to an existing job skips
 updates. The update stage has a separate 15-minute budget.
 
+Every new VNC allocation checks the three Craft applications against the
+official `storytold` GitHub releases, Claude Code against Anthropic's `latest`
+channel, and Notion Desktop against the [official Notion Linux repository](https://app.linux-packages.notion.com/).
+These checks run in parallel before the desktop starts. The desktop reuses an
+up-to-date image or local copy, verifies updates before activating them, and
+keeps a working version when the release service is unavailable. The XFCE
+Applications menu includes WordCraft and DeckCraft under Office, VectorCraft
+under Graphics, and Notion. Notion also starts with `notion` from the VNC
+desktop terminal.
+
+Notion runs the Linux executable from the signed package published by Notion.
+Both modes use `~/.config/Notion` from the same named environment's persistent
+home, so restarting a job or switching between mutable and read-only modes keeps
+that environment's Notion login. Different environment names have separate
+profiles. Open Notion and sign in through its usual desktop flow on first use.
+
+Both Codex and Claude Code use the headless stdio servers named `wordcraft`,
+`vectorcraft`, and `deckcraft`. Their client settings live in the container
+home. When a BlueHive Claude login is available, the container can use the
+host's Linux credential file. Inspect the installed clients and connections
+from `blhc3`:
+
+```bash
+wordcraft-cli --version
+vectorcraft-cli --version
+deckcraft-cli --version
+claude --version
+codex mcp get vectorcraft
+claude mcp get vectorcraft
+```
+
 Once ready, OpenCodex and the Codex daemon run independently inside the job.
 Stopping, updating, or restarting either service leaves VNC and SSH running.
 The Codex daemon is restarted automatically after two missing process checks;
@@ -689,7 +715,7 @@ The Slurm launch scripts share these resource options:
 - `--env NAME`: select or create a persistent environment; default `default`
 - `--geometry WIDTHxHEIGHT`: set the initial/fallback VNC framebuffer; default
   `2560x1440`; TigerVNC dynamically matches its full-screen viewport
-- `--immutable`: run the original read-only image without preparing a sandbox
+- `--immutable`: run the Craft-equipped read-only SIF directly
 - `--restart`: replace the current VNC job
 - `--no-open`: do not open a VNC viewer
 

@@ -129,7 +129,7 @@ Cursor tunnel 保留为显式选项：
 
 ## 8. Remote VNC
 
-VNC 使用以下公共只读镜像：
+VNC 从以下公共 Ubuntu/XFCE 基础镜像构建用户自己的默认 SIF，预装三款 Craft 桌面应用、对应 CLI 和 MCP、Claude Code、官方 Notion Desktop 和 ChatGPT Desktop。ChatGPT 从 OpenAI 的签名 APT 源安装，可从 XFCE 桌面的 ChatGPT 快捷方式打开，用已有订阅的 ChatGPT 账号登录。
 
 ```text
 /scratch/snormanh_lab/shared/remote-vnc/images/ubuntu-vnc-xfce-g3_24.04.sif
@@ -149,7 +149,7 @@ $REMOTE_SHARED_ROOT/remote-vnc/users/$USER/
 
 `deploy_remote_tools.sh --vnc` 和 `--all` 只复制这些文件，不会在登录节点构建 SIF。
 
-公共 SIF 无法读取或校验失败时，VNC 作业会在 Slurm 分配内用仓库附带的 Apptainer 定义构建用户镜像。可以为一次运行指定其他目录：
+每个新 VNC 作业都会复核私有 SIF，并在桌面启动前并行检查三个 Craft 应用、Claude Code 和 Notion Desktop 的上游版本。可以从 XFCE 应用菜单或用 `notion` 打开 Notion，并在应用中登录。同名环境的可写和只读作业使用同一个持久 Notion 用户目录，重启或切换运行模式后仍可沿用登录。不同环境名称各自保留登录。首次构建若遇到公共 SIF 无法读取或校验失败，就使用仓库固定的 OCI 镜像。可以为一次运行指定其他目录：
 
 ```bash
 ./remote_vnc.sh --root /path/you/can/write --no-open

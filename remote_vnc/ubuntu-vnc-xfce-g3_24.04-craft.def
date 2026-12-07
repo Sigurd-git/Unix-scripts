@@ -1,0 +1,72 @@
+Bootstrap: localimage
+From: base.sif
+
+%files
+    update_craft_apps.sh /opt/remote-vnc-image-installer.sh
+    update_claude_code.sh /opt/remote-vnc-claude-installer.sh
+    install_codex_seed.sh /opt/remote-vnc-codex-seed-installer.sh
+    install_notion_desktop.sh /opt/remote-vnc-notion-installer.sh
+    install_chatgpt_desktop.sh /opt/remote-vnc-chatgpt-installer.sh
+    chatgpt-archive-keyring.asc /opt/chatgpt-archive-keyring.asc
+
+%post
+    set -eu
+    umask 022
+    export DEBIAN_FRONTEND=noninteractive
+
+    set --
+    for package in bubblewrap curl jq tar gzip coreutils dpkg util-linux \
+        ca-certificates libasound2t64 libxkbcommon0 libxkbcommon-x11-0 \
+        libegl1 libegl-mesa0 libgl1-mesa-dri libvulkan1 mesa-vulkan-drivers \
+        libx11-6 libx11-xcb1 libxcursor1 libxi6 libxrandr2 libxcb1 \
+        ostree gpg libgtk-3-0t64 libnss3 libnspr4 libcups2t64 libxcomposite1 \
+        libxdamage1 libxext6 libxfixes3 libgbm1 libudev1 libdbus-1-3 libcairo2 \
+        libpango-1.0-0 libatk-bridge2.0-0t64 libatspi2.0-0t64; do
+        installed_status="$(dpkg-query -W -f='${Status}' "${package}" 2>/dev/null || true)"
+        if [ "${installed_status}" != "install ok installed" ]; then
+            set -- "$@" "${package}"
+        fi
+    done
+    if [ "$#" -gt 0 ]; then
+        apt-get -o APT::Sandbox::User=root update
+        apt-get -o APT::Sandbox::User=root install -y --no-install-recommends "$@"
+    fi
+
+    /bin/bash /opt/remote-vnc-image-installer.sh image
+    /bin/bash /opt/remote-vnc-claude-installer.sh image
+    /bin/bash /opt/remote-vnc-codex-seed-installer.sh >/dev/null
+    /bin/bash /opt/remote-vnc-notion-installer.sh image
+    /bin/bash /opt/remote-vnc-chatgpt-installer.sh >/dev/null
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
+    rm -f /opt/remote-vnc-image-installer.sh /opt/remote-vnc-claude-installer.sh \
+        /opt/remote-vnc-codex-seed-installer.sh /opt/remote-vnc-notion-installer.sh \
+        /opt/remote-vnc-chatgpt-installer.sh /opt/chatgpt-archive-keyring.asc
+
+%test
+    set -eu
+    for command_name in vncserver vncpasswd xfce4-session bwrap; do
+        command -v "${command_name}" >/dev/null
+    done
+    for app in wordcraft deckcraft vectorcraft; do
+        test -x "/usr/local/bin/${app}"
+        test -x "/usr/local/bin/${app}-cli"
+        test -s "/usr/local/share/applications/ai.storyteller.${app}.desktop"
+        test -d "/opt/remote-vnc/craft/${app}/current"
+        "/usr/local/bin/${app}-cli" --version
+    done
+    test "$(readlink -e /usr/local/bin/claude)" = /opt/remote-vnc/claude/claude
+    timeout 15 /usr/local/bin/claude --version
+    timeout 20 /usr/local/bin/codex --version
+    timeout 15 /usr/bin/google-chrome-stable --version
+    test "$(dpkg-query -W -f='${Status}' chatgpt)" = 'install ok installed'
+    test -x "$(command -v chatgpt)"
+    test -s /usr/share/applications/chatgpt.desktop
+    test -x /usr/local/bin/notion
+    test -s /usr/local/share/applications/com.notion.app.desktop.notion.desktop
+    notion_binary=/opt/remote-vnc/notion/current/files/lib/com.notion.app.desktop.notion/Notion
+    test -x "${notion_binary}"
+    notion_libraries="$(LC_ALL=C ldd "${notion_binary}")"
+    case "${notion_libraries}" in
+        *'not found'*) printf '%s\n' "${notion_libraries}" >&2; exit 1 ;;
+    esac

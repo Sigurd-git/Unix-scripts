@@ -38,6 +38,8 @@ opencodex_supervisor_publish_timeout_seconds=60
 runtime_directory="${service_directory}/runtime"
 environment_common_helpers="${release_directory}/environment_common.sh"
 codex_mount_namespace_helper="${release_directory}/codex_mount_namespace.sh"
+craft_mcp_script="${release_directory}/configure_craft_mcp.sh"
+craft_mcp_timeout_seconds=30
 container_codex_home="${container_home}/.codex"
 persistent_codex_home="${environment_home}/.codex"
 codex_seed_standalone_directory="/opt/codex-home/packages/standalone"
@@ -87,7 +89,7 @@ migration_status="NOT_STARTED"
 for required_path in \
     "${environment_rootfs}" "${environment_home}" \
     "${environment_common_helpers}" "${opencodex_supervisor_script}" \
-    "${codex_mount_namespace_helper}"; do
+    "${codex_mount_namespace_helper}" "${craft_mcp_script}"; do
     [[ -e "${required_path}" ]] || {
         printf 'Required OpenCodex path is missing: %s\n' \
             "${required_path}" >&2
@@ -665,6 +667,17 @@ timeout 900 "${apptainer_executable}" "${instance_exec_options[@]}" \
     printf 'AI tool update preflight failed. Log: %s\n' "${service_log_file}" >&2
     exit 3
 }
+
+# Use the migrated environment config and the executable the app server will
+# run. OpenCodex may now inject its routing into the same configuration file.
+write_service_state "CONFIGURING_CRAFT_MCP"
+if ! timeout -k 5 "${craft_mcp_timeout_seconds}" \
+    "${apptainer_executable}" "${instance_exec_options[@]}" "${service_instance_uri}" \
+    /bin/bash "${craft_mcp_script}" "${managed_codex_executable}" >> "${service_log_file}" 2>&1; then
+    printf 'Codex MCP registration failed. Log: %s\n' \
+        "${service_log_file}" >&2
+    exit 3
+fi
 
 write_container_wrapper() {
     local destination_file="$1"

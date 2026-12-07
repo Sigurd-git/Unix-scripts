@@ -57,7 +57,7 @@ Options:
   -r, --root PATH            Override REMOTE_SHARED_ROOT
   --env NAME                 Persistent environment name (default: default)
   --geometry WIDTHxHEIGHT    Initial/fallback VNC size (default: 2560x1440)
-  --immutable                Run the original read-only VNC image
+  --immutable                Run the read-only VNC image directly
   --restart     Replace the current VNC job with a newly managed job
   --no-open     Prepare SSH and VNC without opening a VNC viewer
   -h, --help    Show this help
@@ -663,6 +663,14 @@ connection_file="${user_service_directory}/state/connection.env"
 
 for required_file in \
     "${release_directory}/start_vnc.sh" \
+    "${release_directory}/update_craft_apps.sh" \
+    "${release_directory}/configure_craft_mcp.sh" \
+    "${release_directory}/update_claude_code.sh" \
+    "${release_directory}/install_codex_seed.sh" \
+    "${release_directory}/configure_claude_craft_mcp.sh" \
+    "${release_directory}/install_notion_desktop.sh" \
+    "${release_directory}/install_chatgpt_desktop.sh" \
+    "${release_directory}/chatgpt-archive-keyring.asc" \
     "${release_directory}/configure_desktop.sh" \
     "${release_directory}/macos_shortcut.sh" \
     "${release_directory}/bluehive-aurora.svg" \
@@ -674,6 +682,7 @@ for required_file in \
     "${release_directory}/environment-packages.txt" \
     "${release_directory}/matlab-products.txt" \
     "${release_directory}/ubuntu-vnc-xfce-g3_24.04.def" \
+    "${release_directory}/ubuntu-vnc-xfce-g3_24.04-craft.def" \
     "${release_directory}/ubuntu-vnc-xfce-g3_24.04.sha256" \
     "${remote_job_launcher_file}" \
     "${remote_helper_file}" \
@@ -1015,11 +1024,14 @@ else
         printf '[remote-vnc] Submitted VNC Job %s.\n' "${job_id}" >&2
     fi
 
-    wait_deadline=$((
-        SECONDS + image_build_timeout_seconds +
+    # Parallel Craft, Claude and Notion updates (480s) and two MCP steps (30s each), with 5s grace each.
+    desktop_apps_timeout_seconds=555
+    vnc_wait_seconds=$((
+        image_build_timeout_seconds +
         environment_build_timeout_seconds + startup_timeout_seconds +
-        opencodex_startup_timeout_seconds + 120 + 900
+        opencodex_startup_timeout_seconds + 120 + 900 + desktop_apps_timeout_seconds
     ))
+    wait_deadline=$((SECONDS + vnc_wait_seconds))
     last_job_description=""
     last_launcher_stage=""
     while ((SECONDS < wait_deadline)); do
@@ -1055,9 +1067,15 @@ else
             reported_stage="${image_stage:-${launcher_stage}}"
         elif [[ "${launcher_stage}" == "PREPARING_ENVIRONMENT" ]]; then
             reported_stage="${environment_stage:-${launcher_stage}}"
-        elif [[ "${launcher_stage}" == "STARTING_VNC" && "${environment_mode}" == "mutable" ]]; then
-            service_stage="$(read_state_value "${user_service_directory}/state/jobs/${job_id}/opencodex/service.env" STATUS || true)"
-            [[ -n "${service_stage}" ]] && reported_stage="${service_stage}"
+        elif [[ "${launcher_stage}" == "STARTING_VNC" ]]; then
+            vnc_stage="$(head -n 1 "${user_service_directory}/state/jobs/${job_id}/status" 2>/dev/null || true)"
+            if [[ "${vnc_stage}" == "UPDATING_DESKTOP_APPS" ||
+                  "${vnc_stage}" == "CONFIGURING_DESKTOP_MCP" ]]; then
+                reported_stage="${vnc_stage}"
+            elif [[ "${environment_mode}" == "mutable" ]]; then
+                service_stage="$(read_state_value "${user_service_directory}/state/jobs/${job_id}/opencodex/service.env" STATUS || true)"
+                [[ -n "${service_stage}" ]] && reported_stage="${service_stage}"
+            fi
         fi
         if [[ "${reported_stage}" != "${last_launcher_stage}" ]]; then
             printf '[remote-vnc] Job %s stage=%s\n' \
@@ -1072,7 +1090,7 @@ else
     done
     vnc_connection_is_ready "${job_id}" || {
         printf 'Timed out after %s seconds waiting for VNC Job %s.\n' \
-            "$((image_build_timeout_seconds + environment_build_timeout_seconds + startup_timeout_seconds + opencodex_startup_timeout_seconds + 120 + 900))" \
+            "${vnc_wait_seconds}" \
             "${job_id}" >&2
         exit 5
     }
