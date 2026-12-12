@@ -59,7 +59,7 @@ Options:
   --geometry WIDTHxHEIGHT    Initial/fallback VNC size (default: 2560x1440)
   --immutable                Run the read-only VNC image directly
   --restart     Replace the current VNC job with a newly managed job
-  --no-open     Prepare SSH and VNC without opening a VNC viewer
+  --no-open     Prepare SSH and VNC without opening a VNC viewer (Linux default)
   -h, --help    Show this help
 
 After startup:
@@ -211,7 +211,13 @@ if [[ -n "${requested_node}" ]]; then
         fail "invalid node name: ${requested_node}"
 fi
 
-for required_command in ssh scp sftp ssh-keygen lsof nc curl awk sed cksum mktemp launchctl plutil; do
+local_platform="$(uname -s)"
+case "${local_platform}" in
+    Darwin) tunnel_commands=(launchctl plutil) ;;
+    Linux)  tunnel_commands=(systemctl systemd-run journalctl); open_vnc_viewer=false ;;
+    *)      fail "unsupported launcher platform: ${local_platform}" ;;
+esac
+for required_command in ssh sftp ssh-keygen lsof nc curl awk sed cksum mktemp "${tunnel_commands[@]}"; do
     command -v "${required_command}" >/dev/null 2>&1 ||
         fail "required command is unavailable: ${required_command}"
 done
@@ -238,6 +244,11 @@ launch_agent_directory="${HOME}/Library/LaunchAgents"
 launch_agent_file="${launch_agent_directory}/${launch_agent_label}.plist"
 launch_agent_stdout="${HOME}/Library/Logs/remote-vnc-${cluster_name}.out.log"
 launch_agent_stderr="${HOME}/Library/Logs/remote-vnc-${cluster_name}.err.log"
+systemd_tunnel_unit="unix-scripts-vnc-${cluster_name}.service"
+if [[ "${local_platform}" == Linux ]]; then
+    systemctl --user show --property=Version >/dev/null ||
+        fail "could not connect to the systemd user manager"
+fi
 remote_requested_node="${requested_node:-__REMOTE_VNC_SCHEDULER__}"
 
 login_control_path="$(cluster_control_path "${cluster_name}")" || exit 1
@@ -335,11 +346,14 @@ ensure_vnc_identity() {
     [[ -r "${identity_file}" && -r "${identity_file}.pub" ]] ||
         fail "SSH identity or public key is missing: ${identity_file}"
     chmod 600 "${identity_file}"
-    ssh-keygen -lf "${identity_file}.pub" >/dev/null ||
-        fail "invalid SSH public key: ${identity_file}.pub"
 }
 
 ensure_vnc_identity
+client_public_key="$(awk 'NF && $1 !~ /^#/ { print }' "${identity_file}.pub")"
+if [[ -z "${client_public_key}" || "${client_public_key}" == *$'\n'* ]] ||
+   ! ssh-keygen -lf - <<< "${client_public_key}" >/dev/null; then
+    fail "expected one SSH public key in ${identity_file}.pub"
+fi
 
 REMOTE_TOOLS_CONTROL_PATH="${login_control_path}"
 export CLUSTER HOSTNAME USER REMOTE_USER REMOTE_SHARED_ROOT
@@ -355,7 +369,6 @@ vnc_user_service_directory="${vnc_root_directory}/users/${remote_user_name}"
 remote_job_launcher_file="${vnc_release_directory}/remote_vnc_job.sh"
 remote_helper_file="${vnc_release_directory}/remote_vnc_job_sshd.sh"
 remote_authorized_keys_file="${vnc_user_service_directory}/state/remote-vnc-authorized-key.pub"
-remote_key_temporary_file="${remote_authorized_keys_file}.tmp.$$"
 remote_bh_env_config_file="${vnc_user_service_directory}/state/bh-env-config.env"
 remote_bh_env_wrapper="${vnc_user_service_directory}/bin/bh-env"
 
@@ -476,20 +489,52 @@ printf '[remote-vnc] Persistent SSH host key %s: %s\n' \
     "${persistent_server_key_status}" "${persistent_server_public_key}" >&2
 REMOTE_PREPARE
 
-/usr/bin/scp -F /dev/null -q -O -o BatchMode=yes \
-    -o "ControlPath=${login_control_path}" \
-    "${identity_file}.pub" \
-    "${login_ssh_target}:${remote_key_temporary_file}" ||
-    fail "could not upload the Mac public key"
-remote_tools_ssh_bash_args \
-    "${remote_key_temporary_file}" "${remote_authorized_keys_file}" <<'REMOTE_INSTALL_KEY'
+# Send the key on stdin. Serialize the read, merge and rename across clients.
+install_key_script="$(cat <<'REMOTE_INSTALL_KEY'
 set -Eeuo pipefail
-temporary_key_file="$1"
-authorized_keys_file="$2"
-ssh-keygen -lf "${temporary_key_file}" >/dev/null
-chmod 600 "${temporary_key_file}"
-mv "${temporary_key_file}" "${authorized_keys_file}"
+umask 077
+authorized_keys_file="$1"
+IFS= read -r client_key
+key_fingerprints() {
+    ssh-keygen -E sha256 -lf "$1" | awk '{print $2}'
+}
+client_fingerprint="$(key_fingerprints - <<< "${client_key}")"
+
+exec 9>>"${authorized_keys_file}.lock"
+flock -w 30 9 || {
+    echo "Timed out waiting for the VNC authorized keys lock" >&2
+    exit 2
+}
+[[ ! -L "${authorized_keys_file}" &&
+   ( ! -e "${authorized_keys_file}" || -f "${authorized_keys_file}" ) ]] || {
+    echo "Expected a regular VNC authorized keys file" >&2
+    exit 2
+}
+
+# Keep the original key line, including any restrictions and comment.
+if [[ -s "${authorized_keys_file}" ]] &&
+   grep -q '^[[:space:]]*[^#[:space:]]' "${authorized_keys_file}"; then
+    fingerprints="$(key_fingerprints "${authorized_keys_file}")"
+    if grep -Fxq -- "${client_fingerprint}" <<< "${fingerprints}"; then
+        exit 0
+    fi
+fi
+
+temporary_key_file="$(mktemp "${authorized_keys_file}.XXXXXX")"
+trap 'rm -f -- "${temporary_key_file}"' EXIT
+if [[ -s "${authorized_keys_file}" ]]; then
+    cat "${authorized_keys_file}" > "${temporary_key_file}"
+    if [[ -n "$(tail -c 1 "${temporary_key_file}")" ]]; then
+        printf '\n' >> "${temporary_key_file}"
+    fi
+fi
+printf '%s\n' "${client_key}" >> "${temporary_key_file}"
+mv -fT "${temporary_key_file}" "${authorized_keys_file}"
 REMOTE_INSTALL_KEY
+)"
+remote_tools_ssh_command /bin/bash -c "${install_key_script}" remote-vnc-install-key \
+    "${remote_authorized_keys_file}" <<< "${client_public_key}" ||
+    fail "could not install the client public key"
 
 remote_tools_ssh_bash_args \
     "${vnc_release_directory}" \
@@ -1412,6 +1457,11 @@ listener_uses_ssh_master() {
 launch_agent_process_id() {
     local launch_agent_record
 
+    if [[ "${local_platform:-Darwin}" == Linux ]]; then
+        systemctl --user show --property=MainPID --value "${systemd_tunnel_unit}" \
+            2>/dev/null || true
+        return
+    fi
     launch_agent_record="$(
         launchctl print "${launch_agent_domain}/${launch_agent_label}" \
             2>/dev/null || true
@@ -1439,24 +1489,30 @@ listener_uses_managed_ssh() {
 read_local_rfb_banner() {
     local requested_port="$1"
     local rfb_banner=""
+    local nc_arguments=(-G 3 -w 1)
 
+    if [[ "${local_platform}" == Linux ]]; then
+        nc_arguments=(-d -w 3)
+    fi
     rfb_banner="$(
-        /usr/bin/nc -G 3 -w 1 127.0.0.1 "${requested_port}" 2>/dev/null |
+        /usr/bin/nc "${nc_arguments[@]}" 127.0.0.1 "${requested_port}" 2>/dev/null |
             /usr/bin/head -c 12
     )" || true
     printf '%s' "${rfb_banner}"
 }
 
-local_vnc_rfb_is_ready() {
-    local requested_port="$1"
-
-    [[ "$(read_local_rfb_banner "${requested_port}")" == RFB\ * ]]
-}
-
 wait_for_local_vnc_rfb() {
     local requested_port="$1"
-
-    local_vnc_rfb_is_ready "${requested_port}"
+    local banner
+    banner="$(read_local_rfb_banner "${requested_port}")"
+    # TigerVNC also sends a 3.3 banner when temporarily refusing a client.
+    if [[ "${banner}" == "RFB 003.003" ]]; then
+        log_message "TigerVNC returned RFB 3.3 instead of 3.8. Retrying once in 15 seconds."
+        sleep 15
+        banner="$(read_local_rfb_banner "${requested_port}")"
+    fi
+    [[ "${banner}" == "RFB 003.008" ]] || return 1
+    log_message "VNC tunnel on localhost:${requested_port} returned ${banner}."
 }
 
 local_opencodex_http_is_ready() {
@@ -1509,14 +1565,30 @@ choose_local_vnc_port() {
 }
 
 launch_agent_is_loaded() {
+    if [[ "${local_platform}" == Linux ]]; then
+        systemctl --user is-active --quiet "${systemd_tunnel_unit}"
+        return
+    fi
     launchctl print "${launch_agent_domain}/${launch_agent_label}" \
         >/dev/null 2>&1
 }
 
+show_local_tunnel_errors() {
+    if [[ "${local_platform}" == Linux ]]; then
+        journalctl --user --unit="${systemd_tunnel_unit}" -n 80 --no-pager >&2 || true
+    else
+        tail -n 80 "${launch_agent_stderr}" >&2 2>/dev/null || true
+    fi
+}
+
 stop_local_vnc_connection() {
     if launch_agent_is_loaded; then
-        launchctl bootout "${launch_agent_domain}/${launch_agent_label}" \
-            >/dev/null 2>&1 || true
+        if [[ "${local_platform}" == Linux ]]; then
+            systemctl --user stop "${systemd_tunnel_unit}" >/dev/null 2>&1 || true
+        else
+            launchctl bootout "${launch_agent_domain}/${launch_agent_label}" \
+                >/dev/null 2>&1 || true
+        fi
     fi
     /usr/bin/ssh -F /dev/null -S "${ssh_control_path}" -O exit \
         "${vnc_ssh_target}" \
@@ -1543,13 +1615,14 @@ master_check_output="$(
 )"
 local_vnc_port=""
 ssh_master_process_id=""
+reuse_verified_vnc_forward=false
 
 if [[ "${master_check_output}" == *"Master running"* ]]; then
     ssh_master_process_id="$(
         sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' <<< "${master_check_output}"
     )"
     if [[ "${ssh_master_process_id}" != "$(launch_agent_process_id)" ]]; then
-        log_message "Replacing an SSH control connection not owned by the VNC LaunchAgent."
+        log_message "Replacing an SSH control connection not owned by the VNC tunnel service."
         stop_local_vnc_connection
         master_check_output=""
         ssh_master_process_id=""
@@ -1577,6 +1650,9 @@ if [[ "${master_check_output}" == *"Master running"* ]]; then
               "${saved_local_vnc_port}" =~ ^[0-9]+$ ]] &&
            listener_uses_managed_ssh "${saved_local_vnc_port}"; then
             local_vnc_port="${saved_local_vnc_port}"
+            if [[ "$(read_local_state_value SSH_MASTER_PID || true)" == "${ssh_master_process_id}" ]]; then
+                reuse_verified_vnc_forward=true
+            fi
         else
             for ((candidate_port = remote_vnc_port + 10000;
                   candidate_port <= remote_vnc_port + 10050;
@@ -1627,46 +1703,53 @@ if [[ "${master_check_output}" != *"Master running"* ]]; then
         "${vnc_ssh_target}"
     )
 
-    mkdir -p "${launch_agent_directory}" "${HOME}/Library/Logs"
-    launch_agent_temporary_file="$(mktemp "${launch_agent_file}.XXXXXX")"
-    {
-        printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>'
-        printf '%s\n' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
-        printf '%s\n' '<plist version="1.0">'
-        printf '%s\n' '<dict>'
-        printf '%s\n' '    <key>Label</key>'
-        printf '    <string>%s</string>\n' "$(xml_escape "${launch_agent_label}")"
-        printf '%s\n' '    <key>ProgramArguments</key>'
-        printf '%s\n' '    <array>'
-        for launch_agent_argument in "${launch_agent_arguments[@]}"; do
-            printf '        <string>%s</string>\n' \
-                "$(xml_escape "${launch_agent_argument}")"
-        done
-        printf '%s\n' '    </array>'
-        printf '%s\n' '    <key>RunAtLoad</key>'
-        printf '%s\n' '    <true/>'
-        printf '%s\n' '    <key>KeepAlive</key>'
-        printf '%s\n' '    <false/>'
-        printf '%s\n' '    <key>ProcessType</key>'
-        printf '%s\n' '    <string>Background</string>'
-        printf '%s\n' '    <key>StandardOutPath</key>'
-        printf '    <string>%s</string>\n' "$(xml_escape "${launch_agent_stdout}")"
-        printf '%s\n' '    <key>StandardErrorPath</key>'
-        printf '    <string>%s</string>\n' "$(xml_escape "${launch_agent_stderr}")"
-        printf '%s\n' '</dict>'
-        printf '%s\n' '</plist>'
-    } > "${launch_agent_temporary_file}"
-    plutil -lint "${launch_agent_temporary_file}" >/dev/null || {
-        unlink "${launch_agent_temporary_file}"
-        fail "the generated LaunchAgent file is invalid"
-    }
-    chmod 600 "${launch_agent_temporary_file}"
-    mv "${launch_agent_temporary_file}" "${launch_agent_file}"
+    if [[ "${local_platform}" == Linux ]]; then
+        log_message "Starting the Slurm SSH connection and VNC tunnel..."
+        systemd-run --user --unit="${systemd_tunnel_unit}" --collect \
+            --service-type=exec --expand-environment=no -- "${launch_agent_arguments[@]}" ||
+            fail "could not start the VNC SSH user service"
+    else
+        mkdir -p "${launch_agent_directory}" "${HOME}/Library/Logs"
+        launch_agent_temporary_file="$(mktemp "${launch_agent_file}.XXXXXX")"
+        {
+            printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>'
+            printf '%s\n' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+            printf '%s\n' '<plist version="1.0">'
+            printf '%s\n' '<dict>'
+            printf '%s\n' '    <key>Label</key>'
+            printf '    <string>%s</string>\n' "$(xml_escape "${launch_agent_label}")"
+            printf '%s\n' '    <key>ProgramArguments</key>'
+            printf '%s\n' '    <array>'
+            for launch_agent_argument in "${launch_agent_arguments[@]}"; do
+                printf '        <string>%s</string>\n' \
+                    "$(xml_escape "${launch_agent_argument}")"
+            done
+            printf '%s\n' '    </array>'
+            printf '%s\n' '    <key>RunAtLoad</key>'
+            printf '%s\n' '    <true/>'
+            printf '%s\n' '    <key>KeepAlive</key>'
+            printf '%s\n' '    <false/>'
+            printf '%s\n' '    <key>ProcessType</key>'
+            printf '%s\n' '    <string>Background</string>'
+            printf '%s\n' '    <key>StandardOutPath</key>'
+            printf '    <string>%s</string>\n' "$(xml_escape "${launch_agent_stdout}")"
+            printf '%s\n' '    <key>StandardErrorPath</key>'
+            printf '    <string>%s</string>\n' "$(xml_escape "${launch_agent_stderr}")"
+            printf '%s\n' '</dict>'
+            printf '%s\n' '</plist>'
+        } > "${launch_agent_temporary_file}"
+        plutil -lint "${launch_agent_temporary_file}" >/dev/null || {
+            unlink "${launch_agent_temporary_file}"
+            fail "the generated LaunchAgent file is invalid"
+        }
+        chmod 600 "${launch_agent_temporary_file}"
+        mv "${launch_agent_temporary_file}" "${launch_agent_file}"
 
-    launch_agent_is_loaded && stop_local_vnc_connection
-    log_message "Starting the Slurm SSH connection and VNC tunnel..."
-    launchctl bootstrap "${launch_agent_domain}" "${launch_agent_file}" ||
-        fail "could not start the VNC SSH LaunchAgent"
+        launch_agent_is_loaded && stop_local_vnc_connection
+        log_message "Starting the Slurm SSH connection and VNC tunnel..."
+        launchctl bootstrap "${launch_agent_domain}" "${launch_agent_file}" ||
+            fail "could not start the VNC SSH LaunchAgent"
+    fi
 
     for _ in {1..30}; do
         master_check_output="$(
@@ -1686,11 +1769,11 @@ if [[ "${master_check_output}" != *"Master running"* ]]; then
         sleep 1
     done
     [[ "${master_check_output}" == *"Master running"* ]] || {
-        tail -n 80 "${launch_agent_stderr}" >&2 2>/dev/null || true
+        show_local_tunnel_errors
         fail "the Slurm SSH control connection is not running"
     }
     listener_uses_ssh_master "${local_vnc_port}" ||
-        fail "the VNC LaunchAgent does not own local port ${local_vnc_port}"
+        fail "the VNC tunnel service does not own local port ${local_vnc_port}"
     mv -f "${launch_agent_control_path}" "${ssh_control_path}" ||
         fail "could not publish the VNC SSH control socket"
     master_check_output="$(
@@ -1719,11 +1802,17 @@ if [[ -z "${local_vnc_port}" ]]; then
 fi
 listener_uses_managed_ssh "${local_vnc_port}" ||
     fail "SSH did not listen on local VNC port ${local_vnc_port}"
-log_message "Checking the VNC tunnel on localhost:${local_vnc_port}..."
-wait_for_local_vnc_rfb "${local_vnc_port}" || {
-    tail -n 80 "${launch_agent_stderr}" >&2 2>/dev/null || true
-    fail "local VNC tunnel on port ${local_vnc_port} did not return an RFB banner"
-}
+# Repeated unauthenticated probes can temporarily block the viewer. For a
+# verified forward on the same SSH master, check the remote listener below.
+if [[ "${reuse_verified_vnc_forward}" == true ]]; then
+    log_message "Reusing the verified VNC tunnel on localhost:${local_vnc_port}."
+else
+    log_message "Checking the VNC tunnel on localhost:${local_vnc_port}..."
+    wait_for_local_vnc_rfb "${local_vnc_port}" || {
+        show_local_tunnel_errors
+        fail "local VNC tunnel on port ${local_vnc_port} did not return the expected RFB 3.8 banner"
+    }
+fi
 
 if [[ "${active_environment_mode}" == "mutable" ]]; then
     opencodex_forward_specification="127.0.0.1:${local_opencodex_port}"
@@ -1742,7 +1831,7 @@ if [[ "${active_environment_mode}" == "mutable" ]]; then
     listener_uses_ssh_master "${local_opencodex_port}" ||
         fail "SSH did not listen on local OpenCodex port ${local_opencodex_port}"
     wait_for_local_opencodex_http "${local_opencodex_port}" || {
-        tail -n 80 "${launch_agent_stderr}" >&2 2>/dev/null || true
+        show_local_tunnel_errors
         active_opencodex_status="stopped"
         log_message "OpenCodex is unavailable; VNC and SSH are ready. Run ocx start inside blhc3 to restore it."
     }
@@ -1758,12 +1847,20 @@ validation_record="$(
         timeout --kill-after=5 45 /bin/bash -s -- \
         "${REMOTE_SHARED_ROOT}" "${active_environment_name}" \
         "${active_environment_mode}" \
-        "${active_codex_app_server_status}" <<'REMOTE_VALIDATE'
+        "${active_codex_app_server_status}" "${remote_vnc_port}" <<'REMOTE_VALIDATE'
 set -Eeuo pipefail
 remote_shared_root="$1"
 environment_name="$2"
 environment_mode="$3"
 codex_app_server_status="$4"
+vnc_port="$5"
+ss -H -ltn "sport = :${vnc_port}" | awk -v addr="127.0.0.1:${vnc_port}" '
+    $4 == addr { found = 1 }
+    END { exit !found }
+' || {
+    printf 'VNC is not listening on 127.0.0.1:%s in the job.\n' "${vnc_port}" >&2
+    exit 1
+}
 printf 'JOB_ID=%s\n' "${SLURM_JOB_ID:-}"
 printf 'NODE=%s\n' "$(hostname -s)"
 printf 'CPUS=%s\n' "${SLURM_CPUS_PER_TASK:-}"
@@ -1922,6 +2019,7 @@ local_state_temporary_file="$(mktemp "${local_connection_state_file}.XXXXXX")"
     printf 'LOGIN_HOST=%s\n' "${HOSTNAME}"
     printf 'LOGIN_CONTROL_PATH=%s\n' "${login_control_path}"
     printf 'SSH_CONTROL_PATH=%s\n' "${ssh_control_path}"
+    printf 'SSH_MASTER_PID=%s\n' "${ssh_master_process_id}"
     printf 'IDENTITY_FILE=%s\n' "${identity_file}"
     printf 'KNOWN_HOSTS_FILE=%s\n' "${known_hosts_file}"
     printf 'HOST_KEY_ALIAS=%s\n' "${vnc_host_key_alias}"
@@ -2035,6 +2133,8 @@ if [[ "${open_vnc_viewer}" == "true" ]]; then
         log_message "Enter the VNC password manually."
         open "${vnc_url}"
     fi
+elif [[ "${local_platform}" == Linux ]]; then
+    log_message "The Linux launcher leaves the VNC viewer closed; use ${vnc_url}."
 else
     log_message "Viewer launch skipped (--no-open)."
 fi

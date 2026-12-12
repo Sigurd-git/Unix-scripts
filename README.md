@@ -1,7 +1,7 @@
 # Unix Scripts - BlueHive CLI
 
 Command-line tools for starting Slurm-aware SSH, VNC, and development
-environments from macOS.
+environments from macOS. The Remote VNC launcher also runs on Linux.
 
 ## Features
 
@@ -148,7 +148,7 @@ The job remains separate from the `my_sshd` job created by `remote_sshd.sh`.
 
 The VNC job starts two SSH services:
 
-- The Mac connects with `blhc3` to a public-key-only sshd running inside
+- The client connects with `blhc3` to a public-key-only sshd running inside
   the read-only Apptainer rootfs.
 - The container and the **Bluehive Host Terminal** use a private localhost sshd
   to return to the compute host.
@@ -183,7 +183,7 @@ Start with the defaults (8 CPUs, no GPU, 64 GiB, 120 hours):
 ./remote_vnc.sh
 ```
 
-After the SSH and VNC checks pass, the script opens TigerVNC in full screen
+On macOS, after the SSH and VNC checks pass, the script opens TigerVNC in full screen
 when it is installed under `/Applications`; otherwise it uses macOS Screen
 Sharing. Full screen lets TigerVNC forward the Mac Command key to the remote
 desktop automatically. The viewer asks the server to match the current monitor
@@ -194,6 +194,21 @@ without opening a viewer with:
 ```bash
 ./remote_vnc.sh --no-open
 ```
+
+On Linux, the launcher starts the SSH tunnel as a transient systemd user
+service. It requires a running systemd user manager, `systemd-run` with
+`--expand-environment=no`, `journalctl`, `lsof`, and OpenBSD `nc`. Connect
+your VNC viewer to the loopback address printed by the launcher.
+
+If the tunnel drops, rerun `./remote_vnc.sh` with the same profile and
+environment. It reuses the running Slurm job and restores the VNC forward
+and, for a mutable environment, the OpenCodex dashboard on `127.0.0.1:10102`.
+Use the VNC port printed on reconnect if the previous port was busy.
+
+For a new tunnel, the launcher checks the TigerVNC RFB 3.8 greeting. Repeated
+unauthenticated connections can temporarily block the viewer. When the same
+SSH process still owns the verified forward for this job, the launcher checks
+the local and remote listeners without opening another VNC connection.
 
 The initial framebuffer is `2560x1440`. TigerVNC dynamically changes it to the
 current full-screen viewport after authentication. `--geometry` controls the
@@ -285,7 +300,13 @@ The first VNC launch also creates a dedicated client key at
 `~/.local/share/unix-scripts/id_ed25519`. It does not depend on an existing
 personal SSH key. Set `REMOTE_VNC_IDENTITY_FILE` to use another identity.
 
-Override it for one run with:
+The launcher adds each new client public key once to
+`users/<username>/state/remote-vnc-authorized-key.pub` under the remote VNC
+root. It matches keys by SHA-256 fingerprint and preserves existing entries,
+including key restrictions and comments. Keys persist across job restarts.
+To revoke a client, remove its entry from that file.
+
+Override the shared root for one run with:
 
 ```bash
 ./remote_vnc.sh --root /path/you/can/write --no-open
@@ -313,6 +334,7 @@ ${REMOTE_SHARED_ROOT}/remote-vnc/
 └── users/${USER}/
     ├── state/
     │   ├── connection.env
+    │   ├── remote-vnc-authorized-key.pub
     │   ├── vnc-password.txt
     │   ├── remote-ssh/
     │   │   ├── server-key
@@ -630,7 +652,7 @@ container. New behavior applies to newly started jobs; an existing job keeps
 the launcher it started with. Use `remote_vnc.sh --restart` with its desired
 resource options when ready to replace that allocation.
 
-The same managed SSH connection exposes the OpenCodex dashboard on the Mac:
+The same managed SSH connection exposes the OpenCodex dashboard on the client:
 
 ```text
 http://127.0.0.1:10102
@@ -727,14 +749,14 @@ Run any script with `--help` for its current defaults.
 - Saved profiles use mode `0600`; saving the password is optional.
 - Cluster SSH connections use explicit parameters. Generated SSH aliases share
   these settings with other OpenSSH clients.
-- VNC listens on compute-node loopback and reaches the Mac through an SSH local forward.
+- VNC listens on compute-node loopback and reaches the client through an SSH local forward.
 - TigerVNC keeps connection blacklisting enabled and requires `VncAuth`; its
   send/receive text clipboard parameters are checked before a job is marked ready.
-- The mutable VNC job's external SSH service runs inside the read-only Apptainer rootfs, accepts only the configured public key, and enables SFTP.
+- The mutable VNC job's external SSH service runs inside the read-only Apptainer rootfs, accepts authorized public keys, and enables SFTP.
 - Each user's VNC state directory uses mode `0700`; the VNC password file uses mode `0600`.
 - The external SSH host key persists in each user's mode `0700` state directory;
   its private file uses mode `0600`, and the key pair is checked before use.
-- The Mac checks the persistent SSH host key before storing the VNC connection state.
+- The client checks the persistent SSH host key before storing the VNC connection state.
 - The script rejects a container SSH shell, host backchannel, OpenCodex proxy, or Codex app-server process outside the expected Slurm batch cgroup.
 - Shared and private SIF files are checked before execution.
 - Mutable environments and checkpoints remain under each user's mode `0700` directory.
