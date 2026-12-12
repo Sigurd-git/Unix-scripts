@@ -689,6 +689,11 @@ write_container_wrapper() {
     {
         printf '#!/usr/bin/env bash\n'
         printf 'set -Eeuo pipefail\n'
+        if [[ "${command_name}" == ocx ]]; then
+            # Remote Link probes --version on the same pipe as connect --key-stdin.
+            # Keep the nested SSH client from draining that pipe during discovery.
+            printf 'if [[ $# == 1 && "$1" == --version ]]; then exec </dev/null; fi\n'
+        fi
         printf 'if [[ "${BH_ENV_SERVICE_INSTANCE:-}" == %q ]]; then\n' \
             "${service_instance_name}"
         if [[ "${command_name}" == "ocx" ]]; then

@@ -43,6 +43,8 @@ MOCK
 cat > "${container_home}/.local/bin/bluehive-host-shell" <<'MOCK'
 #!/usr/bin/env bash
 printf 'host\n' >> "${TEST_SERVICE_COMMAND_LOG}"
+# A nested ssh reads the pipe even if the version command itself never does.
+if [[ "$1" == *' --version' ]]; then cat >/dev/null; fi
 unset BH_ENV_ACTIVE BH_ENV_SERVICE_INSTANCE
 exec bash -c "$1"
 MOCK
@@ -63,6 +65,10 @@ write_container_wrapper "${container_home}/.local/bin/codex" "${managed_codex_ex
 BH_ENV_ACTIVE=1 "${container_home}/.local/bin/ocx" status 'an argument; $(literal)'
 grep -qx 'ocx-real|fixture-instance|status an argument; $(literal)' "${TEST_SERVICE_COMMAND_LOG}"
 [[ "$(head -n 2 "${TEST_SERVICE_COMMAND_LOG}")" == $'host\ninstance' ]]
+printf '%s' 'probe-input' | (
+    BH_ENV_ACTIVE=1 "${container_home}/.local/bin/ocx" --version >/dev/null
+    [[ "$(cat)" == probe-input ]]
+)
 : > "${TEST_SERVICE_COMMAND_LOG}"
 BH_ENV_ACTIVE=1 "${container_home}/.local/bin/codex" app-server daemon restart
 grep -qx 'codex-real|fixture-instance|app-server daemon restart' "${TEST_SERVICE_COMMAND_LOG}"

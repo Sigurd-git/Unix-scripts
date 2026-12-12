@@ -198,11 +198,9 @@ if [[ -n "${opencodex_port}" ]] &&
     exit 2
 fi
 
-# Editors such as VS Code Remote-SSH start their own server on a port chosen
-# inside the job, so the client cannot name the target in advance. Any loopback
-# address of the job is allowed; AllowTcpForwarding=local still keeps the
-# session from reaching other hosts, and the session can already run commands
-# here, so this grants no additional reach.
+# VS Code chooses a local forwarding target and OpenCodex Home requests a
+# reverse listener. Both ports are dynamic. Restrict the job side of each
+# direction to IPv4 loopback with PermitOpen and PermitListen respectively.
 permit_open_targets="127.0.0.1:*"
 
 write_container_ssh_files() {
@@ -495,8 +493,9 @@ sshd_arguments=(
     -o X11Forwarding=no
     -o AllowAgentForwarding=no
     -o AllowStreamLocalForwarding=no
-    -o AllowTcpForwarding=local
+    -o AllowTcpForwarding=yes
     -o "PermitOpen=${permit_open_targets}"
+    -o "PermitListen=127.0.0.1:*"
     -o PermitTunnel=no
     -o GatewayPorts=no
     -o PermitUserEnvironment=no

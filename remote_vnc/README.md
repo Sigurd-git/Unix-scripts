@@ -163,7 +163,14 @@ run only for a new allocation or an explicit update command, not on reconnect.
 For mutable environments, `remote_vnc_job_sshd.sh` starts the public SSH server
 inside the read-only sandbox. `blhc3` therefore opens Fish directly in the
 container, while SFTP, VNC forwarding, and OpenCodex forwarding use the same
-Slurm-bound connection. `bluehive-host-shell` returns to the allocation host,
+Slurm-bound connection. SSH allows local forwarding to `127.0.0.1` on the
+compute node and remote forwarding that explicitly listens on `127.0.0.1`
+there. OpenCodex Home uses the latter for Remote Link. Loopback is shared
+by processes on the node, so forwarded services still need authentication.
+New allocations use these options. Reconnecting to an existing allocation
+keeps its original SSH startup arguments.
+
+`bluehive-host-shell` returns to the allocation host,
 keeping the current absolute directory when accessible there. Otherwise it
 tries the host path corresponding to the container home, `/bluehive-home`, or
 `/host`, then falls back to the host home. This applies to interactive shells
